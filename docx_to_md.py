@@ -49,8 +49,12 @@ def convert(src_word):
             f, convert_image=mammoth.images.img_element(save_image)
         )
 
+    # mammoth emits "__" for bold, but markdown cannot close "__" when a
+    # letter/digit follows CJK text (e.g. __账号/密码：__jz001), so use "**"
+    md_text = result.value.replace("__", "**")
+
     with open(tgt_md, "w", encoding="utf-8") as out:
-        out.write(result.value)
+        out.write(md_text)
 
     print(f"images extracted: {next(counter) - 1}")
     print(f"output: {tgt_md}")
