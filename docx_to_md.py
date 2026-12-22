@@ -1,10 +1,41 @@
 import itertools
 import os
+import re
 from pathlib import Path
 import argparse
 
 import mammoth
 
+
+
+HEADING_LEVEL_UP = re.compile(r"^(#{1,5})(\s)")
+
+
+def _transform_outside_fences(text, fn):
+    """Apply fn to every line that is not inside a ``` fenced code block"""
+    out = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        out.append(line if in_fence else fn(line))
+    return "\n".join(out)
+
+
+def _promote_title(md_text):
+    """First entirely-bold line becomes the '# ' document title"""
+    lines = md_text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        m = re.match(r"^\*\*(.+?)\*\*$", line.strip())
+        if m:
+            lines[i] = f"# {m.group(1)}"
+            return "\n".join(lines)
+        break  # first non-empty line is not a bold-only line
+    return md_text
 
 
 def convert(src_word):
@@ -52,6 +83,14 @@ def convert(src_word):
     # mammoth emits "__" for bold, but markdown cannot close "__" when a
     # letter/digit follows CJK text (e.g. __账号/密码：__jz001), so use "**"
     md_text = result.value.replace("__", "**")
+
+    # unified heading convention: '# ' = document title, so Word headings
+    # shift down one level (H1 -> '##', H2 -> '###', ...) and the Word
+    # title (first entirely-bold line) becomes '# '
+    md_text = _transform_outside_fences(
+        md_text, lambda ln: HEADING_LEVEL_UP.sub(r"#\1\2", ln)
+    )
+    md_text = _promote_title(md_text)
 
     with open(tgt_md, "w", encoding="utf-8") as out:
         out.write(md_text)

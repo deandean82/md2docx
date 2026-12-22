@@ -65,3 +65,4 @@ bold = true
 east_asia_font = "宋体"
 latin_font = "Consolas"
 size_pt = 7.5
+highlight = false            # false = 代码统一黑色无高亮；true = pandoc 语法高亮配色

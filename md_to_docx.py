@@ -50,13 +50,76 @@ DEFAULT_CONFIG = {
     "heading4": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 12, "bold": True},
     "heading5": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 10.5, "bold": True},
     "heading6": {"east_asia_font": "黑体", "latin_font": "Arial", "size_pt": 9, "bold": True},
-    "code": {"east_asia_font": "宋体", "latin_font": "Consolas", "size_pt": 7.5},
+    "code": {"east_asia_font": "宋体", "latin_font": "Consolas", "size_pt": 7.5, "highlight": False},
 }
 
-# manual "N." prefixes on H1 lines are stripped before conversion: the
+# pandoc syntax-highlighting token styles; pre-defining them plain (based on
+# Verbatim Char, no colors) stops pandoc from injecting its colored defaults
+TOKEN_STYLES = [
+    "NormalTok", "IdentifierTok", "KeywordTok", "DataTypeTok", "DecValTok",
+    "BaseNTok", "FloatTok", "CharTok", "StringTok", "VerbatimStringTok",
+    "SpecialStringTok", "SpecialCharTok", "ConstantTok", "CommentTok",
+    "DocumentationTok", "AnnotationTok", "CommentVarTok", "OtherTok",
+    "FunctionTok", "VariableTok", "ControlFlowTok", "OperatorTok",
+    "BuiltInTok", "ExtensionTok", "PreprocessorTok", "AttributeTok",
+    "RegionMarkerTok", "InformationTok", "WarningTok", "AlertTok", "ErrorTok",
+    "ImportTok",
+]
+
+# manual "N." prefixes on Heading 1 lines are stripped before conversion: the
 # template numbers Heading 1 automatically, a literal number would double it
 # (handles both mammoth's escaped "1\." and a plain "1.")
-H1_MANUAL_NUMBER = re.compile(r"(?m)^# (\d+)(\\?[.、．])\s+")
+H1_MANUAL_NUMBER = re.compile(r"^# (\d+)(\\?[.、．])\s+")
+HEADING_LINE = re.compile(r"^(#{1,6})\s")
+
+
+def _transform_outside_fences(text, fn):
+    """Apply fn to every line that is not inside a ``` fenced code block"""
+    out = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        out.append(line if in_fence else fn(line))
+    return "\n".join(out)
+
+
+def _uses_title_convention(text):
+    """True for mds where '# ' is the document title: at most one '# '
+    heading and, if present, it is the first one (the standard emitted by
+    docx_to_md.py); older mds with several '# ' headings stay as they are
+    """
+    h1_count = 0
+    first_is_h1 = None
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = HEADING_LINE.match(line)
+        if m:
+            if first_is_h1 is None:
+                first_is_h1 = m.group(1) == "#"
+            if m.group(1) == "#":
+                h1_count += 1
+    return h1_count == 0 or (h1_count == 1 and first_is_h1)
+
+
+def _demote_to_title_convention(text):
+    """'# ' title line becomes a bold paragraph (the title rule picks it up)
+    and all other headings move up one level (## -> #, ### -> ##, ...)"""
+    def fn(line):
+        if line.startswith("# "):
+            return f"**{line[2:].strip()}**"
+        if re.match(r"^#{2,6}\s", line):
+            return line[1:]
+        return line
+
+    return _transform_outside_fences(text, fn)
 
 
 def deep_merge(base, override):
@@ -171,6 +234,11 @@ def build_reference(config, ref_path):
     vc.font.name = code["latin_font"]
     _set_east_asia(vc, code["east_asia_font"])
 
+    if not code.get("highlight", False):
+        for tok in TOKEN_STYLES:
+            st = _add_style(doc, tok, WD_STYLE_TYPE.CHARACTER)
+            st.base_style = vc
+
     hl = _add_style(doc, "Hyperlink", WD_STYLE_TYPE.CHARACTER)
     hl.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
     hl.font.underline = True
@@ -201,10 +269,16 @@ def prepare_reference(template, ref_path, config):
     doc.save(ref_path)
 
 
-def strip_manual_h1_numbers(src_md, tmp_md):
-    """Write a copy of the md with manual Heading 1 numbers stripped"""
+def preprocess_md(src_md, tmp_md, auto_number=True):
+    """Normalize the md to the standard heading convention and strip manual
+    Heading 1 numbers before pandoc sees it"""
     text = src_md.read_text(encoding="utf-8")
-    text = H1_MANUAL_NUMBER.sub(r"# ", text)
+    if _uses_title_convention(text):
+        text = _demote_to_title_convention(text)
+    if auto_number:
+        text = _transform_outside_fences(
+            text, lambda ln: H1_MANUAL_NUMBER.sub("# ", ln)
+        )
     tmp_md.write_text(text, encoding="utf-8")
 
 
@@ -301,12 +375,11 @@ def convert(src_md, tgt_docx=None, template=None, config=None):
                 build_reference(config, tmp.name)
             else:
                 prepare_reference(template, tmp.name, config)
-            if config["heading1"].get("auto_number", True):
-                strip_manual_h1_numbers(src_md, Path(tmp_md.name))
-            else:
-                Path(tmp_md.name).write_text(
-                    src_md.read_text(encoding="utf-8"), encoding="utf-8"
-                )
+            preprocess_md(
+                src_md,
+                Path(tmp_md.name),
+                config["heading1"].get("auto_number", True),
+            )
             pypandoc.convert_file(
                 tmp_md.name,
                 "docx",
