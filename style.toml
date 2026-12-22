@@ -1,0 +1,67 @@
+# md → docx 排版标准配置
+# 只写需要修改的键即可，未写的键使用脚本内置默认值
+# 命令行 -c 可指定其他配置文件
+
+[page]                       # 页面（A4）
+margin_top_mm = 25.4
+margin_bottom_mm = 25.4
+margin_left_mm = 31.75
+margin_right_mm = 31.75
+
+[body]                       # 正文（Normal / Body Text）
+east_asia_font = "宋体"       # 中文字体
+latin_font = "Consolas"      # 西文/数字字体
+size_pt = 10.5
+
+[title]                      # 文档大标题（第一段全加粗正文）
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 16                 # 三号
+center = true
+bold = true
+
+[heading1]                   # 一级标题
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 16
+bold = true
+auto_number = true           # 自动编号（1、2、3…）
+space_before_pt = 17         # 段前
+space_after_pt = 16.5        # 段后
+line_spacing = 2.4           # 行距（倍数）
+blank_line_before = true     # 标题前空一行
+
+[heading2]
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 15
+bold = true
+
+[heading3]
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 14
+bold = true
+
+[heading4]
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 12
+bold = true
+
+[heading5]
+east_asia_font = "宋体"
+latin_font = "宋体"
+size_pt = 10.5
+bold = true
+
+[heading6]
+east_asia_font = "黑体"
+latin_font = "Arial"
+size_pt = 9
+bold = true
+
+[code]                       # 代码块（Source Code / Verbatim Char）
+east_asia_font = "宋体"
+latin_font = "Consolas"
+size_pt = 7.5

@@ -1,0 +1,12 @@
+# md <-> docx 双向转换工具
+# 需要 Python >= 3.11（tomllib 为标准库）
+
+# docx -> markdown（docx_to_md.py）
+mammoth==1.11.0
+
+# markdown -> docx（md_to_docx.py）
+# pypandoc-binary 自带 pandoc 可执行程序，无需单独安装 pandoc
+pypandoc-binary==1.17
+
+# docx 读写：生成 reference-doc、输出后处理（md_to_docx.py）
+python-docx==1.2.0
