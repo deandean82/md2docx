@@ -1,68 +1,37 @@
-# md → docx 排版标准配置
-# 只写需要修改的键即可，未写的键使用脚本内置默认值
-# 命令行 -c 可指定其他配置文件
+# Markdown -> DOCX 样式配置
+# 只改下面这些参数即可：标题和正文的字体、字号、行距、段间距。
+# latin_font  = 西文 / 数字 / 符号的字体
+# east_asia_font = 中文（及日韩文字）的字体，Word 中分别存放在 w:eastAsia
+#                  里，运行时的字体名不会把中文带偏。
+# size_pt     = 字号（磅）。正文 10.5 = 五号，标题见 [heading.sizes]。
+# line_spacing = 倍行距，如 1.5 表示 1.5 倍行距。
+# space_before_pt / space_after_pt = 段前 / 段后间距（磅）。
+# 段落首行缩进固定为 0，不在这里配置。
 
-[page]                       # 页面（A4）
-margin_top_mm = 25.4
-margin_bottom_mm = 25.4
-margin_left_mm = 31.75
-margin_right_mm = 31.75
-
-[body]                       # 正文（Normal / Body Text）
-east_asia_font = "宋体"       # 中文字体
-latin_font = "Consolas"      # 西文/数字字体
-size_pt = 10.5
-
-[title]                      # 文档大标题（第一段全加粗正文）
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 16                 # 三号
-center = true
-bold = true
-
-[heading1]                   # 一级标题
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 16
-bold = true
-auto_number = true           # 自动编号（1、2、3…）
-space_before_pt = 17         # 段前
-space_after_pt = 16.5        # 段后
-line_spacing = 2.4           # 行距（倍数）
-blank_line_before = true     # 标题前空一行
-
-[heading2]
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 15
-bold = true
-
-[heading3]
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 14
-bold = true
-
-[heading4]
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 12
-bold = true
-
-[heading5]
-east_asia_font = "宋体"
-latin_font = "宋体"
-size_pt = 10.5
-bold = true
-
-[heading6]
-east_asia_font = "黑体"
-latin_font = "Arial"
-size_pt = 9
-bold = true
-
-[code]                       # 代码块（Source Code / Verbatim Char）
-east_asia_font = "宋体"
+[body]
 latin_font = "Consolas"
-size_pt = 7.5
-highlight = false            # false = 代码统一黑色无高亮；true = pandoc 语法高亮配色
+east_asia_font = "宋体"
+size_pt = 10.5
+bold = false
+color = "000000"
+line_spacing = 1.5
+space_before_pt = 0
+space_after_pt = 6
+
+[heading]
+latin_font = "Consolas"
+east_asia_font = "宋体"
+bold = true
+color = "000000"
+line_spacing = 1.5
+space_before_pt = 12
+space_after_pt = 6
+
+# 按标题级别 1~6 的字号（磅）
+[heading.sizes]
+"1" = 16
+"2" = 14
+"3" = 12
+"4" = 11
+"5" = 11
+"6" = 11

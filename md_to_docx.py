@@ -1,422 +1,518 @@
+#!/usr/bin/env python3
+"""Markdown -> DOCX, styled only by a small TOML config (heading + body).
+
+Usage:
+    python md2docx.py INPUT.md [-o OUTPUT.docx] [-c CONFIG.toml]
+
+Without -c, ./style.toml is used if present, else built-in defaults
+(the same values as the shipped style.toml).
+"""
 import argparse
-import os
-import re
-import tempfile
-import tomllib
+import copy
+import sys
+from urllib.parse import unquote
 from pathlib import Path
 
-import docx
-from docx.enum.style import WD_STYLE_TYPE
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
+
+from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.opc.constants import RELATIONSHIP_TYPE as RT
-from docx.oxml import parse_xml
-from docx.oxml.ns import nsdecls, qn
-from docx.shared import Mm, Pt, RGBColor
+from docx.opc.constants import RELATIONSHIP_TYPE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Emu, Inches, Pt, RGBColor
+from markdown_it import MarkdownIt
 
-import pypandoc
-
-STYLE_FILE = "style.toml"
-NUM_ID = 90  # id of the generated Heading 1 numbering definition
-
-# built-in defaults; a style.toml next to this script overrides them
-DEFAULT_CONFIG = {
-    "page": {
-        "margin_top_mm": 25.4,
-        "margin_bottom_mm": 25.4,
-        "margin_left_mm": 31.75,
-        "margin_right_mm": 31.75,
-    },
-    "body": {"east_asia_font": "宋体", "latin_font": "Consolas", "size_pt": 10.5},
-    "title": {
+DEFAULTS = {
+    "body": {
+        "latin_font": "Consolas",
         "east_asia_font": "宋体",
-        "latin_font": "宋体",
-        "size_pt": 16,
-        "center": True,
-        "bold": True,
+        "size_pt": 10.5,
+        "bold": False,
+        "color": "000000",
+        "line_spacing": 1.5,
+        "space_before_pt": 0,
+        "space_after_pt": 6,
     },
-    "heading1": {
+    "heading": {
+        "latin_font": "Consolas",
         "east_asia_font": "宋体",
-        "latin_font": "宋体",
-        "size_pt": 16,
         "bold": True,
-        "auto_number": True,
-        "space_before_pt": 17,
-        "space_after_pt": 16.5,
-        "line_spacing": 2.4,
-        "blank_line_before": True,
+        "color": "000000",
+        "line_spacing": 1.5,
+        "space_before_pt": 12,
+        "space_after_pt": 6,
+        "sizes": {"1": 16, "2": 14, "3": 12, "4": 11, "5": 11, "6": 11},
     },
-    "heading2": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 15, "bold": True},
-    "heading3": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 14, "bold": True},
-    "heading4": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 12, "bold": True},
-    "heading5": {"east_asia_font": "宋体", "latin_font": "宋体", "size_pt": 10.5, "bold": True},
-    "heading6": {"east_asia_font": "黑体", "latin_font": "Arial", "size_pt": 9, "bold": True},
-    "code": {"east_asia_font": "宋体", "latin_font": "Consolas", "size_pt": 7.5, "highlight": False},
 }
 
-# pandoc syntax-highlighting token styles; pre-defining them plain (based on
-# Verbatim Char, no colors) stops pandoc from injecting its colored defaults
-TOKEN_STYLES = [
-    "NormalTok", "IdentifierTok", "KeywordTok", "DataTypeTok", "DecValTok",
-    "BaseNTok", "FloatTok", "CharTok", "StringTok", "VerbatimStringTok",
-    "SpecialStringTok", "SpecialCharTok", "ConstantTok", "CommentTok",
-    "DocumentationTok", "AnnotationTok", "CommentVarTok", "OtherTok",
-    "FunctionTok", "VariableTok", "ControlFlowTok", "OperatorTok",
-    "BuiltInTok", "ExtensionTok", "PreprocessorTok", "AttributeTok",
-    "RegionMarkerTok", "InformationTok", "WarningTok", "AlertTok", "ErrorTok",
-    "ImportTok",
-]
-
-# manual "N." prefixes on Heading 1 lines are stripped before conversion: the
-# template numbers Heading 1 automatically, a literal number would double it
-# (handles both mammoth's escaped "1\." and a plain "1.")
-H1_MANUAL_NUMBER = re.compile(r"^# (\d+)(\\?[.、．])\s+")
-HEADING_LINE = re.compile(r"^(#{1,6})\s")
+# Word's built-in list styles and the numbering definition each one uses.
+_LIST_BASE_NUM = {
+    "List Bullet": 1, "List Bullet 2": 2, "List Bullet 3": 3,
+    "List Number": 5, "List Number 2": 6, "List Number 3": 7,
+}
+_MAX_IMAGE_WIDTH = Inches(6)  # local images wider than this are scaled down
+_CODE_SIZE_PT = 9          # code (inline + fenced) is always small-five (9 pt)
+_CODE_FILL = "D9D9D9"     # light gray background for code
 
 
-def _transform_outside_fences(text, fn):
-    """Apply fn to every line that is not inside a ``` fenced code block"""
-    out = []
-    in_fence = False
-    for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            out.append(line)
-            continue
-        out.append(line if in_fence else fn(line))
-    return "\n".join(out)
-
-
-def _uses_title_convention(text):
-    """True for mds where '# ' is the document title: at most one '# '
-    heading and, if present, it is the first one (the standard emitted by
-    docx_to_md.py); older mds with several '# ' headings stay as they are
-    """
-    h1_count = 0
-    first_is_h1 = None
-    in_fence = False
-    for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        m = HEADING_LINE.match(line)
-        if m:
-            if first_is_h1 is None:
-                first_is_h1 = m.group(1) == "#"
-            if m.group(1) == "#":
-                h1_count += 1
-    return h1_count == 0 or (h1_count == 1 and first_is_h1)
-
-
-def _demote_to_title_convention(text):
-    """'# ' title line becomes a bold paragraph (the title rule picks it up)
-    and all other headings move up one level (## -> #, ### -> ##, ...)"""
-    def fn(line):
-        if line.startswith("# "):
-            return f"**{line[2:].strip()}**"
-        if re.match(r"^#{2,6}\s", line):
-            return line[1:]
-        return line
-
-    return _transform_outside_fences(text, fn)
-
-
-def deep_merge(base, override):
-    out = dict(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = deep_merge(out[k], v)
+def _merge(base, override):
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge(out[key], value)
         else:
-            out[k] = v
+            out[key] = value
     return out
 
 
 def load_config(path=None):
-    """-c file > style.toml next to this script > built-in defaults"""
-    candidates = [Path(path)] if path else []
-    candidates.append(Path(__file__).with_name(STYLE_FILE))
-    for c in candidates:
-        if not c.exists():
-            continue
-        with open(c, "rb") as f:
-            return deep_merge(DEFAULT_CONFIG, tomllib.load(f))
-    if path:
-        print(f"Config not found: {path}")
-    return DEFAULT_CONFIG
+    """Merge a TOML file over DEFAULTS. Missing file (default lookup) = defaults."""
+    if path is None:
+        candidate = Path("style.toml")
+        if not candidate.exists():
+            return copy.deepcopy(DEFAULTS)
+        path = candidate
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    cfg = _merge(DEFAULTS, data)
+    if cfg["body"]["size_pt"] <= 0:
+        raise ValueError("[body] size_pt must be > 0")
+    sizes = cfg["heading"]["sizes"]
+    if any(int(k) not in range(1, 7) or sizes[str(k)] <= 0 for k in range(1, 7)):
+        raise ValueError("[heading.sizes] needs positive sizes for levels 1-6")
+    return cfg
 
 
-def _set_east_asia(style, font_name):
-    style.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), font_name)
+def _rgb(hex_color):
+    return RGBColor.from_string(str(hex_color).lstrip("#").upper())
 
 
-def _add_style(doc, name, kind):
+def _set_rfonts(rpr, latin, east_asia):
+    rfonts = rpr.get_or_add_rFonts()
+    rfonts.set(qn("w:ascii"), latin)
+    rfonts.set(qn("w:hAnsi"), latin)
+    rfonts.set(qn("w:eastAsia"), east_asia)
+    rfonts.set(qn("w:cs"), latin)
+
+
+def _apply_style(style, cfg, size_pt, set_indents=True):
+    style.font.name = cfg["latin_font"]
+    style.font.size = Pt(size_pt)
+    style.font.bold = cfg["bold"]
+    style.font.color.rgb = _rgb(cfg["color"])
+    _set_rfonts(style.element.get_or_add_rPr(), cfg["latin_font"], cfg["east_asia_font"])
+    pf = style.paragraph_format
+    pf.line_spacing = cfg["line_spacing"]
+    pf.space_before = Pt(cfg["space_before_pt"])
+    pf.space_after = Pt(cfg["space_after_pt"])
+    if set_indents:
+        pf.first_line_indent = Pt(0)  # never indent the first line
+        pf.left_indent = Pt(0)
+
+
+def _format_paragraph(p, cfg, keep_indent=False):
+    pf = p.paragraph_format
+    pf.line_spacing = cfg["line_spacing"]
+    pf.space_before = Pt(cfg["space_before_pt"])
+    pf.space_after = Pt(cfg["space_after_pt"])
+    if not keep_indent:  # list paragraphs keep the numbering style's indents
+        pf.first_line_indent = Pt(0)
+        pf.left_indent = Pt(0)
+    return p
+
+
+def _shade_run(run, fill=_CODE_FILL):
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    run._element.get_or_add_rPr().append(shd)
+
+
+def _shade_paragraph(p, fill=_CODE_FILL):
+    """Shade the whole paragraph (all lines), not just the text runs."""
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    p._p.get_or_add_pPr().insert_element_before(
+        shd, "w:spacing", "w:ind", "w:jc", "w:rPr", "w:sectPr")
+
+
+def _make_run(p, text, cfg, size_pt=None, bold=None, italic=None, code=False):
+    run = p.add_run(text)
+    latin = cfg["latin_font"]
+    east = cfg["east_asia_font"] if not code else cfg["latin_font"]  # code: pure monospace
+    run.font.name = latin
+    run.font.size = Pt(_CODE_SIZE_PT if code else (size_pt if size_pt is not None else cfg["size_pt"]))
+    run.bold = cfg["bold"] if bold is None else bold
+    run.italic = bool(italic)
+    run.font.color.rgb = _rgb(cfg["color"])
+    _set_rfonts(run._element.get_or_add_rPr(), latin, east)
+    if code:
+        _shade_run(run)
+    return run
+
+
+def _new_hyperlink(p, url):
+    if not url:
+        return None
+    r_id = p.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("r:id"), r_id)
+    p._p.append(hyperlink)
+    return hyperlink
+
+
+def _resolve_image(src, base_dir):
+    """Find a local image. markdown-it URL-encodes src (%5C, %E6...), and
+    absolute paths often point at a folder the file has since moved from,
+    so fall back to the file name (searched recursively under base_dir)."""
+    if not src or src.startswith(("http://", "https://", "//", "data:")):
+        return None
+    decoded = unquote(src)
+    root = Path(base_dir) if base_dir else Path.cwd()
+    candidates = [Path(decoded), root / decoded, root / Path(decoded).name]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
     try:
-        return doc.styles.add_style(name, kind)
-    except ValueError:
-        return doc.styles[name]
+        matches = sorted(root.rglob(Path(decoded).name))
+    except OSError:
+        return None
+    return matches[0] if matches else None
 
 
-def _inject_h1_numbering(doc):
-    """Add a decimal auto-number definition and link it to Heading 1"""
-    numbering = doc.part.part_related_by(RT.NUMBERING).element
-    abstract = parse_xml(
-        f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{NUM_ID}">'
-        '<w:multiLevelType w:val="singleLevel"/>'
-        '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
-        '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/>'
-        '<w:lvlJc w:val="left"/>'
-        '<w:pPr><w:ind w:left="0" w:firstLine="0"/></w:pPr></w:lvl>'
-        "</w:abstractNum>"
-    )
-    num = parse_xml(
-        f'<w:num {nsdecls("w")} w:numId="{NUM_ID}">'
-        f'<w:abstractNumId w:val="{NUM_ID}"/></w:num>'
-    )
+def _add_image(p, src, alt, cfg, size_pt, bold, italic, base_dir):
+    path = _resolve_image(src, base_dir)
+    if path is None:  # remote or missing: keep the alt text instead of dropping it
+        if alt:
+            _make_run(p, alt, cfg, size_pt, bold, italic)
+        return
+    shape = p.add_run().add_picture(str(path))
+    if shape.width > _MAX_IMAGE_WIDTH:  # scale down, keep the aspect ratio
+        ratio = _MAX_IMAGE_WIDTH / shape.width
+        shape.height = Emu(int(shape.height * ratio))
+        shape.width = _MAX_IMAGE_WIDTH
+
+
+def _add_inline(p, inline, cfg, size_pt=None, bold_base=None, italic_base=False, base_dir=None):
+    bold = bool(bold_base)
+    italic = bool(italic_base)
+    hyperlink_el = None
+
+    def emit(run):
+        if hyperlink_el is not None:
+            run.underline = True
+            hyperlink_el.append(run._element)  # move the run inside the link
+        return run
+
+    for child in inline.children or []:
+        if child.type == "text":
+            emit(_make_run(p, child.content, cfg, size_pt, bold, italic))
+        elif child.type in ("softbreak", "hardbreak"):
+            emit(p.add_run()).add_break()
+        elif child.type == "strong_open":
+            bold = True
+        elif child.type == "strong_close":
+            bold = False
+        elif child.type == "em_open":
+            italic = True
+        elif child.type == "em_close":
+            italic = False
+        elif child.type == "code_inline":
+            emit(_make_run(p, child.content, cfg, size_pt, bold, italic, code=True))
+        elif child.type == "link_open":
+            hyperlink_el = _new_hyperlink(p, child.attrGet("href"))
+        elif child.type == "link_close":
+            hyperlink_el = None
+        elif child.type == "image":
+            _add_image(p, child.attrGet("src"), child.content or "", cfg,
+                       size_pt, bold, italic, base_dir)
+
+
+def _new_num_id(doc, base_num_id):
+    """Clone a built-in numbering definition so each list restarts numbering."""
+    try:
+        numbering = doc.part.numbering_part.element
+    except AttributeError:
+        return None
+    template = next((n for n in numbering.findall(qn("w:num"))
+                     if n.get(qn("w:numId")) == str(base_num_id)), None)
+    if template is None:
+        return None
+    new_id = max(int(n.get(qn("w:numId"))) for n in numbering.findall(qn("w:num"))) + 1
+    clone = copy.deepcopy(template)
+    clone.set(qn("w:numId"), str(new_id))
+    numbering.append(clone)
+    return new_id
+
+
+def _set_num_pr(p, num_id, ilvl=0):
+    num_pr = p._p.get_or_add_pPr().get_or_add_numPr()
+    for child in list(num_pr):
+        num_pr.remove(child)
+    ilvl_el = OxmlElement("w:ilvl")
+    ilvl_el.set(qn("w:val"), str(ilvl))
+    num_id_el = OxmlElement("w:numId")
+    num_id_el.set(qn("w:val"), str(num_id))
+    num_pr.append(ilvl_el)
+    num_pr.append(num_id_el)
+
+
+def _create_heading_num_id(doc):
+    """Create one 5-level numbering definition for headings 2-6: 1. / 1.1 / 1.1.1 ..."""
+    try:
+        numbering = doc.part.numbering_part.element
+    except AttributeError:
+        return None
+    abstracts = numbering.findall(qn("w:abstractNum"))
+    abstract_id = max((int(a.get(qn("w:abstractNumId"))) for a in abstracts), default=-1) + 1
+    num_id = max((int(n.get(qn("w:numId"))) for n in numbering.findall(qn("w:num"))),
+                 default=-1) + 1
+
+    abstract = OxmlElement("w:abstractNum")
+    abstract.set(qn("w:abstractNumId"), str(abstract_id))
+    multi = OxmlElement("w:multiLevelType")
+    multi.set(qn("w:val"), "multilevel")
+    abstract.append(multi)
+    for ilvl in range(5):
+        lvl = OxmlElement("w:lvl")
+        lvl.set(qn("w:ilvl"), str(ilvl))
+        start = OxmlElement("w:start")
+        start.set(qn("w:val"), "1")
+        fmt = OxmlElement("w:numFmt")
+        fmt.set(qn("w:val"), "decimal")
+        lvl.append(start)
+        lvl.append(fmt)
+        if ilvl:  # restart this level whenever the previous level changes
+            restart = OxmlElement("w:lvlRestart")
+            restart.set(qn("w:val"), str(ilvl - 1))
+            lvl.append(restart)
+        text = OxmlElement("w:lvlText")
+        text.set(qn("w:val"), "%1." if ilvl == 0 else ".".join(f"%{k + 1}" for k in range(ilvl + 1)))
+        lvl.append(text)
+        jc = OxmlElement("w:lvlJc")
+        jc.set(qn("w:val"), "left")
+        lvl.append(jc)
+        p_pr = OxmlElement("w:pPr")
+        tabs = OxmlElement("w:tabs")
+        tab = OxmlElement("w:tab")
+        tab.set(qn("w:val"), "left")
+        tab.set(qn("w:pos"), "360")  # half the default 720 twips tab stop
+        tabs.append(tab)
+        p_pr.append(tabs)
+        ind = OxmlElement("w:ind")
+        ind.set(qn("w:left"), "360")
+        ind.set(qn("w:hanging"), "360")
+        p_pr.append(ind)
+        lvl.append(p_pr)
+        abstract.append(lvl)
+
     first_num = numbering.find(qn("w:num"))
     if first_num is not None:
-        first_num.addprevious(abstract)  # schema order: abstractNum* before num*
+        numbering.insert(numbering.index(first_num), abstract)
     else:
         numbering.append(abstract)
+    num = OxmlElement("w:num")
+    num.set(qn("w:numId"), str(num_id))
+    ref = OxmlElement("w:abstractNumId")
+    ref.set(qn("w:val"), str(abstract_id))
+    num.append(ref)
     numbering.append(num)
-    numpr = doc.styles["Heading 1"].element.get_or_add_pPr().get_or_add_numPr()
-    numpr.get_or_add_numId().val = NUM_ID
+    return num_id
 
 
-def build_reference(config, ref_path):
-    """Generate a pandoc reference docx from config (no template file needed)"""
-    doc = docx.Document()
-
-    pg = config["page"]
-    sec = doc.sections[0]
-    sec.page_width = Mm(210)
-    sec.page_height = Mm(297)
-    sec.top_margin = Mm(pg["margin_top_mm"])
-    sec.bottom_margin = Mm(pg["margin_bottom_mm"])
-    sec.left_margin = Mm(pg["margin_left_mm"])
-    sec.right_margin = Mm(pg["margin_right_mm"])
-
-    body = config["body"]
-    normal = doc.styles["Normal"]
-    normal.font.name = body["latin_font"]
-    normal.font.size = Pt(body["size_pt"])
-    _set_east_asia(normal, body["east_asia_font"])
-
-    for i in range(1, 7):
-        h = config[f"heading{i}"]
-        st = doc.styles[f"Heading {i}"]
-        st.font.name = h.get("latin_font", body["latin_font"])
-        st.font.size = Pt(h["size_pt"])
-        st.font.bold = h.get("bold", True)
-        st.font.color.rgb = RGBColor(0, 0, 0)
-        _set_east_asia(st, h.get("east_asia_font", body["east_asia_font"]))
-
-    h1 = config["heading1"]
-    pf = doc.styles["Heading 1"].paragraph_format
-    pf.space_before = Pt(h1["space_before_pt"])
-    pf.space_after = Pt(h1["space_after_pt"])
-    pf.line_spacing = h1["line_spacing"]
-    if h1.get("auto_number", True):
-        _inject_h1_numbering(doc)
-
-    # styles pandoc assigns to generated content
-    for name in ("Body Text", "First Paragraph", "Compact"):
-        _add_style(doc, name, WD_STYLE_TYPE.PARAGRAPH).base_style = normal
-
-    code = config["code"]
-    sc = _add_style(doc, "Source Code", WD_STYLE_TYPE.PARAGRAPH)
-    sc.base_style = normal
-    sc.font.name = code["latin_font"]
-    sc.font.size = Pt(code["size_pt"])
-    _set_east_asia(sc, code["east_asia_font"])
-
-    vc = _add_style(doc, "Verbatim Char", WD_STYLE_TYPE.CHARACTER)
-    vc.font.name = code["latin_font"]
-    _set_east_asia(vc, code["east_asia_font"])
-
-    if not code.get("highlight", False):
-        for tok in TOKEN_STYLES:
-            st = _add_style(doc, tok, WD_STYLE_TYPE.CHARACTER)
-            st.base_style = vc
-
-    hl = _add_style(doc, "Hyperlink", WD_STYLE_TYPE.CHARACTER)
-    hl.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
-    hl.font.underline = True
-
-    doc.save(ref_path)
+def _list_style_name(ordered, depth):
+    kind = "List Number" if ordered else "List Bullet"
+    return kind if depth <= 1 else f"{kind} {min(depth, 3)}"
 
 
-def prepare_reference(template, ref_path, config):
-    """Copy a user-supplied template docx and add the styles pandoc expects"""
-    doc = docx.Document(template)
-    for name, base_name, kind in (
-        ("Body Text", "Normal", WD_STYLE_TYPE.PARAGRAPH),
-        ("First Paragraph", "Normal", WD_STYLE_TYPE.PARAGRAPH),
-        ("Compact", "Normal", WD_STYLE_TYPE.PARAGRAPH),
-        ("Source Code", "code", WD_STYLE_TYPE.PARAGRAPH),
-        ("Verbatim Char", "Normal", WD_STYLE_TYPE.CHARACTER),
-    ):
-        if name in [s.name for s in doc.styles]:
-            continue
-        st = _add_style(doc, name, kind)
+def _add_hr(doc):
+    p = doc.add_paragraph()
+    pPr = p._p.get_or_add_pPr()
+    borders = pPr.makeelement(qn("w:pBdr"), {})
+    bottom = pPr.makeelement(qn("w:bottom"), {
+        qn("w:val"): "single", qn("w:sz"): "6",
+        qn("w:space"): "1", qn("w:color"): "000000",
+    })
+    borders.append(bottom)
+    pPr.append(borders)
+    return p
+
+
+def convert(md_text, cfg=None, base_dir=None, *, config=None):
+    """Convert Markdown to a Document.
+
+    GUI-compatible entry: convert(md_path, config=cfg)
+    Lower-level entry: convert(md_text, cfg, base_dir=...)
+    """
+    output = None
+    if config is not None:
+        src = Path(md_text)
+        md_text = src.read_text(encoding="utf-8")
+        cfg = config
+        base_dir = base_dir or src.parent
+        output = src.with_suffix(".docx")
+    doc = Document()
+    _apply_style(doc.styles["Normal"], cfg["body"], cfg["body"]["size_pt"])
+    for level in range(1, 7):
+        _apply_style(doc.styles[f"Heading {level}"], cfg["heading"],
+                     cfg["heading"]["sizes"][str(level)])
+    for name in _LIST_BASE_NUM:
         try:
-            st.base_style = doc.styles[base_name]
+            _apply_style(doc.styles[name], cfg["body"], cfg["body"]["size_pt"],
+                         set_indents=False)
         except KeyError:
             pass
-        if name in ("Source Code", "Verbatim Char"):
-            st.font.name = config["code"]["latin_font"]
-            _set_east_asia(st, config["code"]["east_asia_font"])
-    doc.save(ref_path)
+    doc.styles["Normal"].paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    # The document title is the level-1 heading: centered (others stay left).
+    doc.styles["Heading 1"].paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
+    md = MarkdownIt()
+    md.enable("table")
+    tokens = md.parse(md_text)
 
-def preprocess_md(src_md, tmp_md, auto_number=True):
-    """Normalize the md to the standard heading convention and strip manual
-    Heading 1 numbers before pandoc sees it"""
-    text = src_md.read_text(encoding="utf-8")
-    if _uses_title_convention(text):
-        text = _demote_to_title_convention(text)
-    if auto_number:
-        text = _transform_outside_fences(
-            text, lambda ln: H1_MANUAL_NUMBER.sub("# ", ln)
-        )
-    tmp_md.write_text(text, encoding="utf-8")
+    heading_num_id, heading_num_ready = None, False
+    list_stack = []          # each: {"ordered": bool, "num_id": int | None}
+    blockquote_depth = 0
+    first_para_in_item = False
+    table_rows, current_row, in_header = None, None, False
 
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
 
-def apply_title_format(tgt_docx, config):
-    """Apply the fixed title format to the document title
-
-    The title is the first non-empty paragraph, when it is an entirely bold
-    body paragraph; nothing is applied if the document starts with a heading
-    or a non-bold paragraph
-    """
-    t = config["title"]
-    doc = docx.Document(tgt_docx)
-    for p in doc.paragraphs:
-        if not p.text.strip():
+        if tok.type == "heading_open":
+            level = int(tok.tag[1:])
+            if level >= 2 and (doc.paragraphs or doc.tables):
+                # One blank line between preceding content and this heading
+                # (level 1 is the document title: never preceded by one).
+                blank = doc.add_paragraph()
+                blank.paragraph_format.space_before = Pt(0)
+                blank.paragraph_format.space_after = Pt(0)
+                blank.paragraph_format.line_spacing = 1.0
+                blank.paragraph_format.first_line_indent = Pt(0)
+                blank.paragraph_format.left_indent = Pt(0)
+            p = _format_paragraph(doc.add_paragraph(style=f"Heading {level}"),
+                                  cfg["heading"], keep_indent=(level >= 2))
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER if level == 1 else WD_ALIGN_PARAGRAPH.LEFT
+            if level >= 2:  # level 1 is the document title: never numbered
+                if not heading_num_ready:
+                    heading_num_id = _create_heading_num_id(doc)
+                    heading_num_ready = True
+                if heading_num_id is not None:
+                    _set_num_pr(p, heading_num_id, ilvl=level - 2)
+            _add_inline(p, tokens[i + 1], cfg["heading"],
+                        cfg["heading"]["sizes"][str(level)], bold_base=True,
+                        base_dir=base_dir)
+            i += 2  # skip inline + heading_close
             continue
-        if p.style.name.startswith(("Heading", "Title")):
-            return
-        runs = [r for r in p.runs if r.text.strip()]
-        if not runs or not all(r.font.bold for r in runs):
-            return
-        if t.get("center", True):
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        for r in runs:
-            r.font.name = t.get("latin_font", "宋体")
-            r.font.size = Pt(t["size_pt"])
-            r.font.bold = t.get("bold", True)
-            r.element.get_or_add_rPr().get_or_add_rFonts().set(
-                qn("w:eastAsia"), t.get("east_asia_font", "宋体")
-            )
-        break
-    doc.save(tgt_docx)
 
-
-def apply_heading_layout(tgt_docx, config):
-    """Apply the fixed Heading 1 spacing and insert an empty line before
-    each level-1 heading"""
-    h1 = config["heading1"]
-    doc = docx.Document(tgt_docx)
-    if "space_before_pt" in h1:
-        pf = doc.styles["Heading 1"].paragraph_format
-        pf.space_before = Pt(h1["space_before_pt"])
-        pf.space_after = Pt(h1["space_after_pt"])
-        pf.line_spacing = h1["line_spacing"]
-    if h1.get("blank_line_before", True):
-        for p in list(doc.paragraphs):
-            if p.style.name == "Heading 1":
-                p.insert_paragraph_before()
-    doc.save(tgt_docx)
-
-
-def convert(src_md, tgt_docx=None, template=None, config=None):
-    """
-    Convert markdown to docx following the configured standard
-
-    Args:
-        src_md (str): source md file path
-        tgt_docx (str): target docx file path (default: same name as src_md)
-        template (str): optional reference docx (default: generated from config)
-        config (dict): loaded config (default: load_config())
-    """
-    if config is None:
-        config = DEFAULT_CONFIG
-
-    if not Path(src_md).exists():
-        print("File not found")
-        return
-    if Path(src_md).suffix != ".md":
-        print("File is not a md file")
-        return
-    if template is not None and not Path(template).exists():
-        print(f"Template not found: {template}")
-        return
-
-    if tgt_docx is None:
-        tgt_docx = Path(src_md).with_suffix(".docx")
-
-    src_md = Path(src_md).resolve()
-    tgt_docx = Path(tgt_docx).resolve()
-
-    # pandoc resolves relative image paths against the working directory,
-    # so switch to the md file's folder
-    cwd = os.getcwd()
-    os.chdir(src_md.parent)
-    try:
-        tmp = tempfile.NamedTemporaryFile(suffix=".docx", delete=False)
-        tmp.close()
-        # temp md must live next to the source so image paths still resolve
-        tmp_md = tempfile.NamedTemporaryFile(
-            suffix=".md", dir=str(src_md.parent), delete=False
-        )
-        tmp_md.close()
-        try:
-            if template is None:
-                build_reference(config, tmp.name)
+        if tok.type == "paragraph_open":
+            inline = tokens[i + 1]
+            if list_stack and first_para_in_item:
+                top = list_stack[-1]
+                p = _format_paragraph(
+                    doc.add_paragraph(style=_list_style_name(top["ordered"], len(list_stack))),
+                    cfg["body"], keep_indent=True)
+                if top["num_id"] is not None:
+                    _set_num_pr(p, top["num_id"])
+                _add_inline(p, inline, cfg["body"], base_dir=base_dir)
+                first_para_in_item = False
+            elif blockquote_depth:
+                p = _format_paragraph(doc.add_paragraph(), cfg["body"])
+                p.paragraph_format.left_indent = Pt(18)
+                _add_inline(p, inline, cfg["body"], italic_base=True, base_dir=base_dir)
             else:
-                prepare_reference(template, tmp.name, config)
-            preprocess_md(
-                src_md,
-                Path(tmp_md.name),
-                config["heading1"].get("auto_number", True),
-            )
-            pypandoc.convert_file(
-                tmp_md.name,
-                "docx",
-                # no implicit figures: plain inline images, no caption paragraphs
-                format="markdown-implicit_figures",
-                outputfile=str(tgt_docx),
-                extra_args=[f"--reference-doc={tmp.name}"],
-            )
-        finally:
-            os.unlink(tmp.name)
-            os.unlink(tmp_md.name)
-    finally:
-        os.chdir(cwd)
+                p = _format_paragraph(doc.add_paragraph(), cfg["body"])
+                _add_inline(p, inline, cfg["body"], base_dir=base_dir)
+            i += 2  # skip inline + paragraph_close
+            continue
 
-    apply_title_format(tgt_docx, config)
-    apply_heading_layout(tgt_docx, config)
-    print(f"output: {tgt_docx}")
+        if tok.type in ("bullet_list_open", "ordered_list_open"):
+            ordered = tok.type == "ordered_list_open"
+            style_name = _list_style_name(ordered, len(list_stack) + 1)
+            num_id = _new_num_id(doc, _LIST_BASE_NUM[style_name])
+            list_stack.append({"ordered": ordered, "num_id": num_id})
+        elif tok.type in ("bullet_list_close", "ordered_list_close"):
+            list_stack.pop()
+        elif tok.type == "list_item_open":
+            first_para_in_item = True
+        elif tok.type == "blockquote_open":
+            blockquote_depth += 1
+        elif tok.type == "blockquote_close":
+            blockquote_depth -= 1
+        elif tok.type == "fence":
+            p = _format_paragraph(doc.add_paragraph(), cfg["body"])
+            _shade_paragraph(p)  # gray the whole block, lines join into one band
+            lines = tok.content.rstrip("\n").split("\n")
+            for n, line in enumerate(lines):
+                if n:
+                    p.add_run().add_break()
+                _make_run(p, line, cfg["body"], code=True)
+        elif tok.type == "hr":
+            _add_hr(doc)
+        elif tok.type == "table_open":
+            table_rows, in_header = [], False
+        elif tok.type == "thead_open":
+            in_header = True
+        elif tok.type == "tbody_open":
+            in_header = False
+        elif tok.type == "tr_open":
+            current_row = []
+        elif tok.type in ("th_open", "td_open"):
+            current_row.append((tokens[i + 1], in_header))
+            i += 1  # skip the cell's inline token
+        elif tok.type == "tr_close":
+            table_rows.append(current_row)
+        elif tok.type == "table_close":
+            ncols = max(len(r) for r in table_rows)
+            table = doc.add_table(rows=len(table_rows), cols=ncols)
+            try:
+                table.style = "Table Grid"
+            except KeyError:
+                pass
+            for r_idx, row in enumerate(table_rows):
+                for c_idx, (inline, header) in enumerate(row):
+                    cell = table.cell(r_idx, c_idx)
+                    cell.text = ""
+                    p = cell.paragraphs[0]
+                    _format_paragraph(p, cfg["body"])
+                    _add_inline(p, inline, cfg["body"], bold_base=header, base_dir=base_dir)
+            table_rows = None
+        # html_block / html_inline / stray closes: ignored (shortcut: no raw HTML)
+        i += 1
+
+    if output is not None:
+        doc.save(output)
+        print(f"Wrote {output}")
+    return doc
 
 
-def args_get():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-s", required=True, help="source md file path")
-    parser.add_argument("-o", default=None, help="target docx file path")
-    parser.add_argument(
-        "-t", "--template",
-        default=None,
-        help="optional reference docx (default: generated from the config)",
-    )
-    parser.add_argument(
-        "-c", "--config",
-        default=None,
-        help=f"TOML config file (default: {STYLE_FILE} next to this script)",
-    )
-    return parser.parse_args()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Convert Markdown to DOCX using a TOML style config.")
+    parser.add_argument("input", help="Input .md file")
+    parser.add_argument("-o", "--output", help="Output .docx (default: input name with .docx)")
+    parser.add_argument("-c", "--config", help="Config .toml (default: ./style.toml if present)")
+    args = parser.parse_args(argv)
+
+    src = Path(args.input)
+    if not src.is_file():
+        parser.error(f"input file not found: {src}")
+    try:
+        cfg = load_config(args.config)
+    except Exception as exc:
+        parser.error(f"bad config: {exc}")
+    out = Path(args.output) if args.output else src.with_suffix(".docx")
+    convert(src.read_text(encoding="utf-8"), cfg, base_dir=src.parent).save(out)
+    print(f"Wrote {out}")
+    return 0
 
 
 if __name__ == "__main__":
-    args = args_get()
-    config = load_config(args.config)
-    convert(args.s, args.o, args.template, config)
+    sys.exit(main())
