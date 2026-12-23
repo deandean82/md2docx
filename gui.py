@@ -118,8 +118,7 @@ class App:
     def _done(self, ok, log_text):
         if ok:
             self.append_log(log_text if log_text.endswith("\n") else log_text + "\n")
-            suffix = ".md" if self.mode.get() == "docx2md" else ".docx"
-            messagebox.showinfo("完成", f"已生成:\n{Path(self.src).with_suffix(suffix)}")
+            self.append_log("-- 完成 --\n\n")
         else:
             self.append_log(f"出错: {log_text}\n")
             messagebox.showerror("转换失败", log_text)
