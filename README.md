@@ -68,3 +68,7 @@ gui.py            图形界面(调用上述两个脚本)
 style.toml        排版标准(md → docx)
 requirements.txt  依赖清单
 ```
+
+## 打包
+
+`python -m nuitka --follow-imports --standalone --onefile --enable-plugin=tk-inter --windows-icon-from-ico=icon.png --windows-console-mode=disable gui.py`
