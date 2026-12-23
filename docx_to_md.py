@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse
 
 import mammoth
+from mammoth.documents import Break, Hyperlink, Image, Paragraph, Run, Table, Tab, Text
 
 
 
@@ -37,6 +38,120 @@ def _promote_title(md_text):
         break  # first non-empty line is not a bold-only line
     return md_text
 
+
+def _escape_table_text(value):
+    """Escape only characters that would break a Markdown pipe-table cell."""
+    value = str(value)
+    value = value.replace("\\", "\\\\").replace("|", "\\|")
+    value = value.replace("`", "\\`").replace("*", "\\*").replace("_", "\\_")
+    value = value.replace("[", "\\[").replace("]", "\\]")
+    value = value.replace("<", "\\<").replace(">", "\\>")
+    return value
+
+
+def _render_table_inline(children, save_image, bold=False, italic=False):
+    parts = []
+    for node in children:
+        if isinstance(node, Text):
+            parts.append(_escape_table_text(node.value))
+        elif isinstance(node, Run):
+            run_bold = bold or node.is_bold
+            run_italic = italic or node.is_italic
+            text = _render_table_inline(node.children, save_image, run_bold, run_italic)
+            if text and run_bold:
+                text = f"**{text}**"
+            if text and run_italic:
+                text = f"*{text}*"
+            parts.append(text)
+        elif isinstance(node, Hyperlink):
+            href = node.href or (f"#{node.anchor}" if node.anchor else "")
+            label = _render_table_inline(node.children, save_image, bold, italic)
+            if href:
+                parts.append(f"[{label}]({_escape_table_text(href)})")
+            else:
+                parts.append(label)
+        elif isinstance(node, Image):
+            attrs = save_image(node)
+            alt = _escape_table_text(node.alt_text or "")
+            parts.append(f"![{alt}]({attrs['src']})")
+        elif isinstance(node, Break):
+            parts.append("<br>")
+        elif isinstance(node, Tab):
+            parts.append(" ")
+    return "".join(parts)
+
+
+def _render_table_cell(cell, save_image):
+    parts = []
+    for node in cell.children:
+        if isinstance(node, Paragraph):
+            text = _render_table_inline(node.children, save_image)
+            if text:
+                parts.append(text)
+        elif not isinstance(node, Table):
+            text = _render_table_inline([node], save_image)
+            if text:
+                parts.append(text)
+    return "<br>".join(parts).strip()
+
+
+def _table_to_markdown(table, save_image):
+    """Convert a Mammoth table model into a GitHub-style pipe table."""
+    rows = list(table.children)
+    if not rows:
+        return ""
+
+    ncols = max(sum(cell.colspan for cell in row.children) for row in rows)
+    matrix = [[""] * ncols for _ in rows]
+    occupied = set()
+
+    for r_idx, row in enumerate(rows):
+        col_idx = 0
+        for cell in row.children:
+            while (r_idx, col_idx) in occupied:
+                col_idx += 1
+            matrix[r_idx][col_idx] = _render_table_cell(cell, save_image)
+            for r_span in range(cell.rowspan):
+                for c_span in range(cell.colspan):
+                    if r_span or c_span:
+                        occupied.add((r_idx + r_span, col_idx + c_span))
+            col_idx += cell.colspan
+
+    width = max(ncols, 1)
+    lines = ["| " + " | ".join(matrix[0] + [""] * (width - len(matrix[0]))) + " |"]
+    lines.append("| " + " | ".join(["---"] * width) + " |")
+    for row in matrix[1:]:
+        lines.append("| " + " | ".join(row + [""] * (width - len(row))) + " |")
+    return "\n".join(lines)
+
+
+def _replace_tables_with_placeholders(document, save_image):
+    """Mammoth has no Markdown table writer; render tables separately."""
+    converted = []
+
+    def placeholder(index):
+        marker = f"@@MAMMOTHTABLE{index}@@"
+        run = Run(
+            children=[Text(marker)], style_id=None, style_name=None,
+            is_bold=False, is_italic=False, is_underline=False,
+            is_strikethrough=False, is_all_caps=False, is_small_caps=False,
+            vertical_alignment=None, font=None, font_size=None, highlight=None,
+        )
+        return Paragraph(
+            children=[run], style_id=None, style_name=None, numbering=None,
+            alignment=None, indent=None,
+        )
+
+    def walk(children):
+        for index, child in enumerate(children):
+            if isinstance(child, Table):
+                converted.append(_table_to_markdown(child, save_image))
+                children[index] = placeholder(len(converted) - 1)
+            elif hasattr(child, "children"):
+                walk(child.children)
+
+    walk(document.children)
+    return converted
 
 def convert(src_word):
     """
@@ -75,9 +190,16 @@ def convert(src_word):
         return {"src": rel_path}
 
 
+    table_markdown = []
+
+    def transform_document(document):
+        table_markdown.extend(_replace_tables_with_placeholders(document, save_image))
+        return document
+
     with open(src_word, "rb") as f:
         result = mammoth.convert_to_markdown(
-            f, convert_image=mammoth.images.img_element(save_image)
+            f, convert_image=mammoth.images.img_element(save_image),
+            transform_document=transform_document
         )
 
     # mammoth emits "__" for bold, but markdown cannot close "__" when a
@@ -91,6 +213,9 @@ def convert(src_word):
         md_text, lambda ln: HEADING_LEVEL_UP.sub(r"#\1\2", ln)
     )
     md_text = _promote_title(md_text)
+
+    for index, table_md in enumerate(table_markdown):
+        md_text = md_text.replace(f"@@MAMMOTHTABLE{index}@@", table_md)
 
     with open(tgt_md, "w", encoding="utf-8") as out:
         out.write(md_text)
